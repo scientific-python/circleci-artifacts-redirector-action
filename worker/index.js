@@ -283,7 +283,7 @@ export async function timed(waits, label, run, now = Date.now) {
 // every other cache here: a failed get or put (the free plan allows 1,000
 // writes a day), or an entry that does not open, is recorded in trace[field]
 // and otherwise ignored, never failing the delivery.
-export async function shared({kv, privateKey, name, read, trace, field, now = Date.now}) {
+export async function shared({kv, privateKey, name, read, trace, field, now = Date.now, defer = (put) => put}) {
   if (!kv) {
     const {value, ttl} = await read()
     return {value, expires: now() + ttl * 1000}
@@ -306,19 +306,24 @@ export async function shared({kv, privateKey, name, read, trace, field, now = Da
   const {value, ttl} = await read()
   const fresh = {value, expires: now() + ttl * 1000}
   if (ttl >= 60) {
-    try {
-      const sealed = await seal(await key, name, fresh)
-      await timed(trace.waits, `${field} put`, () => kv.put(name, sealed, {expirationTtl: ttl}), now)
-    } catch {
-      trace[field] = 'put-error'
-    }
+    // Nothing in this delivery needs the write to have landed, and a put takes
+    // ~250 ms, so the fetch handler defers it past the response (ctx.waitUntil).
+    // It never rejects: a failure is only recorded.
+    await defer((async () => {
+      try {
+        const sealed = await seal(await key, name, fresh)
+        await timed(trace.waits, `${field} put`, () => kv.put(name, sealed, {expirationTtl: ttl}), now)
+      } catch {
+        trace[field] = 'put-error'
+      }
+    })())
   }
   return fresh
 }
 
 // `trace` collects facts about this delivery for the fetch handler to log;
 // handle() only ever adds to it.
-export async function handle(request, env, {fetchFn = globalThis.fetch, log = () => {}, now = Date.now, trace = {}} = {}) {
+export async function handle(request, env, {fetchFn = globalThis.fetch, log = () => {}, now = Date.now, trace = {}, defer} = {}) {
   if (request.method !== 'POST') {
     return new Response('POST only', {status: 405})
   }
@@ -362,7 +367,7 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
   // or posting -- so a delivery the cached config rules out (no config file,
   // a job that is not watched) never pays for the RSA sign
   let minted
-  const kv = {kv: env.CONFIG_CACHE, privateKey: env.PRIVATE_KEY, trace, now}
+  const kv = {kv: env.CONFIG_CACHE, privateKey: env.PRIVATE_KEY, trace, now, defer}
   const tokenKey = `token:${payload.installation.id}`
   const token = () => minted ??= traced(trace, 'token', tokenKey, TOKEN_TTL_MS, async () => {
     const {value, expires} = await shared({
@@ -443,12 +448,16 @@ let isolate
 let served = 0
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     isolate ??= crypto.randomUUID().slice(0, 8)
     const trace = {delivery: request.headers.get('x-github-delivery'), isolate, served: ++served, steps: []}
+    // KV writes, finished after the response has gone (see shared)
+    const deferred = []
     let response
     try {
-      response = await handle(request, env, {log: keepSteps(trace.steps), trace})
+      response = await handle(request, env, {log: keepSteps(trace.steps), trace, defer: (put) => {
+        deferred.push(put)
+      }})
     } catch (error) {
       // A 500 tells GitHub the delivery failed, so it shows up in the App's
       // "Recent Deliveries" tab rather than vanishing. GitHub never retries a
@@ -461,8 +470,15 @@ export default {
     // One structured record per delivery saying which path it took and what it
     // cost in API calls, so Workers Logs (which records each invocation's CPU
     // time alongside it, and indexes these fields) can attribute the CPU tail;
-    // analytics alone cannot split it. See CLAUDE.md.
-    console.log({...trace, status: response.status, result: await response.clone().text()})
+    // analytics alone cannot split it. See CLAUDE.md. Logged once the
+    // deferred writes are done, so their timings and failures are in it.
+    const record = {status: response.status, result: await response.clone().text()}
+    const logged = Promise.all(deferred).then(() => console.log({...trace, ...record}))
+    if (ctx) {
+      ctx.waitUntil(logged)
+    } else {
+      await logged
+    }
     return response
   },
 }

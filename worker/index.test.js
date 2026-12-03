@@ -472,7 +472,7 @@ test('a delivery never serializes the artifacts payload', async () => {
 })
 
 // A Map-backed stand-in for a Workers KV namespace, with the two calls used
-function fakeKV({getError = false, putError = false} = {}) {
+function fakeKV({getError = false, putError = false, gate = null} = {}) {
   const store = new Map()
   const puts = []
   return {
@@ -485,6 +485,7 @@ function fakeKV({getError = false, putError = false} = {}) {
     },
     async put(key, value, options) {
       puts.push({key, value, options})
+      await gate
       if (putError) {
         throw new Error('KV put limit exceeded')
       }
@@ -648,6 +649,31 @@ test('a failing KV never fails a delivery', async () => {
     assert.equal(trace.kvConfig, expected)
     assert.equal(trace.kvToken, expected)
   }
+})
+
+test('KV writes finish after the response, and are still logged', async (t) => {
+  clearCache()
+  const logged = t.mock.method(console, 'log', () => {})
+  t.mock.method(globalThis, 'fetch', backend({expiresAt: HOUR_FROM_NOW()}).fetchFn)
+  let open
+  const kv = fakeKV({gate: new Promise((resolve) => {
+    open = resolve
+  })})
+  const pending = []
+  const response = await worker.fetch(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: kv}, {waitUntil: (p) => pending.push(p)})
+  // Answered while both puts are still blocked
+  assert.match(await response.text(), /^posted success/)
+  assert.equal(kv.store.size, 0, 'nothing written yet')
+  assert.equal(pending.length, 1)
+  assert.equal(logged.mock.callCount(), 0, 'the record waits for the writes')
+
+  open()
+  await Promise.all(pending)
+  assert.equal(kv.store.size, 2)
+  const record = logged.mock.calls[0].arguments[0]
+  assert.equal(record.kvToken, 'miss')
+  assert.ok(record.waits.some((w) => w.startsWith('kvToken put ok')), 'put timed')
+  assert.ok(record.waits.some((w) => w.startsWith('kvConfig put ok')), 'put timed')
 })
 
 test('trace times every subrequest, in order, with how it ended', async () => {
