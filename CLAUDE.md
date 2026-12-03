@@ -37,7 +37,7 @@ is gone (see "Where things stand" for who is where).
 | `url` output | yes | no — no step to consume it |
 | Private CircleCI projects (`api-token`) | yes | no |
 | Artifact check | any upload (token) or the exact `artifact-path` (no token) | always the exact `artifact-path` |
-| Duplicate CircleCI deliveries | posted twice | deduped for 5 min |
+| Duplicate CircleCI deliveries | posted twice | deduped for 5 min per isolate, so twins ~0.1 s apart (most of them) still post twice |
 | Where a run shows up | a workflow run per `status` event | nowhere; the App's Recent Deliveries tab |
 
 The pending row is the one that bites: any reasoning of the form "a status
@@ -203,8 +203,11 @@ CI never needs them and must never be given them.
   cut to that same expiry (`expireBy`), since a token from KV may have far
   less than 50 minutes left. Keys are versioned (`config:v2:`, `token:v1:`) so
   a rollback never misreads a value; a KV failure is logged in the trace and
-  otherwise ignored. Without the binding (tests, a rolled-back version) the
-  Worker behaves exactly as before. The posted-status dedupe is still
+  otherwise ignored. Writes are deferred past the response with
+  `ctx.waitUntil` (a put takes ~250 ms and nothing in the delivery needs it to
+  have landed); the log record is emitted after them, so it still has their
+  timings and any `put-error`. Without the binding (tests, a rolled-back
+  version) the Worker behaves exactly as before. The posted-status dedupe is still
   per-isolate only.
 - **Every KV entry is sealed** with AES-GCM under a key derived (HKDF) from
   `PRIVATE_KEY`, with the entry's name as associated data. So a token is
@@ -268,8 +271,10 @@ For local read-only work, mint a *second* token rather than reusing the deploy
 one — it can write to production. `tools/cf-usage.py` needs exactly **Account
 Analytics: Read**, provided `CLOUDFLARE_ACCOUNT_ID` is exported too; without it
 the script falls back to listing accounts, which additionally needs Account
-Settings: Read. Add **Workers Tail: Read** to that token if you also want
-`wrangler tail` to stream live deliveries.
+Settings: Read. Add the Workers role **Metadata Read-Only** on this Worker if
+you also want the Workers Logs query API and `wrangler tail`; it replaces the
+legacy "Workers Observability Read" and "Workers Tail Read". ("Account Logs"
+is Logpush, not Workers Logs.)
 
 Not on every push to `master`: the Worker is production for every repo with the
 App installed, so deploying is a decision rather than a consequence of merging.
@@ -332,17 +337,23 @@ not a code change):
 - **The RSA mint is the largest piece of our own code on that path** — ~0.6 ms
   warm in Node, against ~0.1 ms each for verify, parse, config read and the
   artifact scan — and it is paid per installation per isolate.
-- Analytics cannot split CPU by path, and `wrangler tail` needs the deploy
-  token. So Workers Logs is on (`[observability]` in `wrangler.toml`): each
-  invocation record carries its CPU time, and the `fetch` handler logs one
+- Analytics cannot split CPU by path, so Workers Logs is on
+  (`[observability]` in `wrangler.toml`): each invocation record carries its CPU time, and the `fetch` handler logs one
   structured record per delivery: `delivery`, `isolate` (a random id per
   isolate) and `served` (1 means a cold isolate), `bytes`, `repo`,
   `installation`, `context`, `state`, `token`/`config` (`hit` or `miss` on the
   per-isolate caches; absent when the delivery stopped before them; `token`
   is also absent when the cached config made it unnecessary), `kvConfig` and
-  `kvToken` (`hit`, `miss`, `unreadable` for a failed get or an entry that
-  would not open, or `put-error`, on the KV caches; the field was `kv` for the
-  config alone before tokens were shared), `steps`
+  `kvToken` (`hit`, `miss` for nothing stored or nothing visible yet,
+  `expired` for an entry KV served past the life sealed into it, `unreadable`
+  for a failed get or an entry that would not open, or `put-error`, on the KV
+  caches; the field was `kv` for the config alone before tokens were shared),
+  `kvConfigLeftS`/`kvTokenLeftS` (seconds of life a KV hit had left),
+  `statusId` and `created` (the CircleCI status's own `id` and `created_at`:
+  twins differ in `statusId`, and `created` against the delivery GUID's send
+  time splits CircleCI's delay from GitHub's), `respondedMs` (what GitHub
+  waited; the invocation's wall time also counts the deferred KV writes),
+  `steps`
   (the core's `log` narration, strings only — thunks are dropped unevaluated
   by `keepSteps`), `waits` (every fetch and KV get/put after the pending
   check, in order, as `<what> <status> <ms>ms`, e.g.
@@ -352,8 +363,10 @@ not a code change):
   indexes these fields, but the record is a separate event from the
   invocation's own (which carries `cpuTimeMs`), so join the two on the
   request. `wrangler tail --format json` gives both in one object, with
-  `cpuTime` alongside `logs`. Retention is 3 days on the free plan, so look
-  within that window.
+  `cpuTime` alongside `logs`. Retention on the free plan was 3 days and is 7
+  since Cloudflare's December 2026 observability pricing change (a pull on
+  2026-12-02 reached back exactly 7 days); pulls are archived under the
+  gitignored `logs/`.
 - **Reading Workers Logs back, three traps.** (1) An event's `timestamp` is
   the invocation's **end**, and the structured record carries the identical
   value, so start = `timestamp - wallTimeMs`. (2) The query API
@@ -374,6 +387,18 @@ not a code change):
   cold isolate, one ending in a Cloudflare 525 (TLS handshake failure) on the
   token mint. Only that last group is ours to see into, and `waits` exists so
   the next one says which request stalled. No status was lost.
+- **First day with `waits` (1,507 deliveries, 2026-12-02 to 03):** max wall
+  3.98 s, none over 5 s. Of the wall time in deliveries that reach the API:
+  the GitHub status POST 41% (p50 813 ms, max 3.3 s), KV gets 20% (~100 ms
+  each), KV puts 15% (~240 ms each, awaited inline until they were deferred),
+  the artifact host 11%, config reads 7%, token mints 6%. CPU unchanged (p99
+  12 ms, 1.8% over 10 ms). CircleCI sends almost every status **twice**,
+  ~0.1 s apart (563 of 1,291 posts in the week before were twins), so both
+  copies miss every cache, mint and post; no cache short of a Durable Object
+  could dedupe that, and it is not worth one while nothing is killed.
+  Posts used to wait for the token after the artifact check (p50 88 ms, p90
+  195 ms); a watched job with a URL now starts it alongside, at the cost of a
+  token fetched for a watched job that then posts nothing.
 - **First tail with the path logged (10 min, 21 deliveries, 2026-10-27):**
   pending ~1.5 ms and not-CircleCI ~1 ms; `no .github/circleci-artifacts.yml`
   ~5.5 ms and not-watched/no-artifacts ~8.5 ms (token + config, ~0.4 s wall);

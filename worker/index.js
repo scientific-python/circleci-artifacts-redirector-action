@@ -13,7 +13,7 @@
 //       -in downloaded.private-key.pem -out pkcs8.pem
 
 import { normalizeConfig, parseConfig } from '../src/config.js'
-import { resolveStatus } from '../src/core.js'
+import { isWatched, resolveStatus } from '../src/core.js'
 
 export const CONFIG_DIR = '.github'
 export const CANONICAL_CONFIG = 'circleci-artifacts.yml'
@@ -283,7 +283,7 @@ export async function timed(waits, label, run, now = Date.now) {
 // every other cache here: a failed get or put (the free plan allows 1,000
 // writes a day), or an entry that does not open, is recorded in trace[field]
 // and otherwise ignored, never failing the delivery.
-export async function shared({kv, privateKey, name, read, trace, field, now = Date.now}) {
+export async function shared({kv, privateKey, name, read, trace, field, now = Date.now, defer = (put) => put}) {
   if (!kv) {
     const {value, ttl} = await read()
     return {value, expires: now() + ttl * 1000}
@@ -300,25 +300,34 @@ export async function shared({kv, privateKey, name, read, trace, field, now = Da
   }
   if (entry !== null && entry.expires > now()) {
     trace[field] = 'hit'
+    // How much of its life was left, to tell whether the TTL is well chosen
+    trace[`${field}LeftS`] = Math.round((entry.expires - now()) / 1000)
     return entry
   }
-  trace[field] ??= 'miss'
+  // 'expired' is an entry KV still served past the life sealed into it;
+  // 'miss' is nothing stored, or nothing visible yet from this location
+  trace[field] ??= entry === null ? 'miss' : 'expired'
   const {value, ttl} = await read()
   const fresh = {value, expires: now() + ttl * 1000}
   if (ttl >= 60) {
-    try {
-      const sealed = await seal(await key, name, fresh)
-      await timed(trace.waits, `${field} put`, () => kv.put(name, sealed, {expirationTtl: ttl}), now)
-    } catch {
-      trace[field] = 'put-error'
-    }
+    // Nothing in this delivery needs the write to have landed, and a put takes
+    // ~250 ms, so the fetch handler defers it past the response (ctx.waitUntil).
+    // It never rejects: a failure is only recorded.
+    await defer((async () => {
+      try {
+        const sealed = await seal(await key, name, fresh)
+        await timed(trace.waits, `${field} put`, () => kv.put(name, sealed, {expirationTtl: ttl}), now)
+      } catch {
+        trace[field] = 'put-error'
+      }
+    })())
   }
   return fresh
 }
 
 // `trace` collects facts about this delivery for the fetch handler to log;
 // handle() only ever adds to it.
-export async function handle(request, env, {fetchFn = globalThis.fetch, log = () => {}, now = Date.now, trace = {}} = {}) {
+export async function handle(request, env, {fetchFn = globalThis.fetch, log = () => {}, now = Date.now, trace = {}, defer} = {}) {
   if (request.method !== 'POST') {
     return new Response('POST only', {status: 405})
   }
@@ -334,6 +343,11 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
   const payload = JSON.parse(body)
   trace.context = payload.context
   trace.state = payload.state
+  // The status's own id pairs CircleCI's twin deliveries exactly (each twin is
+  // a separate status), and created_at against the delivery GUID's send time
+  // splits CircleCI's delay from GitHub's
+  trace.statusId = payload.id
+  trace.created = payload.created_at
   // Cheap filter first: most status events on a busy repo are not ours, and
   // this path must not cost an API call
   if (!(payload.context ?? '').startsWith('ci/circleci: ')) {
@@ -362,7 +376,7 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
   // or posting -- so a delivery the cached config rules out (no config file,
   // a job that is not watched) never pays for the RSA sign
   let minted
-  const kv = {kv: env.CONFIG_CACHE, privateKey: env.PRIVATE_KEY, trace, now}
+  const kv = {kv: env.CONFIG_CACHE, privateKey: env.PRIVATE_KEY, trace, now, defer}
   const tokenKey = `token:${payload.installation.id}`
   const token = () => minted ??= traced(trace, 'token', tokenKey, TOKEN_TTL_MS, async () => {
     const {value, expires} = await shared({
@@ -397,6 +411,15 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
     return new Response('ignored: no artifact-path configured', {status: 200})
   }
 
+  // A watched job with a URL usually ends in a post, so start getting the token
+  // now, alongside the artifact check, rather than after it: that saved ~90 ms
+  // (p50) to ~200 ms (p90) per post. The cost is a token fetched for a watched
+  // job that turns out to post nothing (no artifacts, no-artifact-state: skip).
+  // Not awaited: a failure surfaces where the token is awaited below, and if
+  // nothing awaits it, cached() has already attached a handler to it.
+  if (isWatched(config, payload.context) && payload.target_url) {
+    token()
+  }
   const status = await resolveStatus({payload, config, fetchFn, log})
   if (status === null) {
     return new Response('ignored: not a watched job, or no artifacts with no-artifact-state: skip', {status: 200})
@@ -443,12 +466,17 @@ let isolate
 let served = 0
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const start = Date.now()
     isolate ??= crypto.randomUUID().slice(0, 8)
     const trace = {delivery: request.headers.get('x-github-delivery'), isolate, served: ++served, steps: []}
+    // KV writes, finished after the response has gone (see shared)
+    const deferred = []
     let response
     try {
-      response = await handle(request, env, {log: keepSteps(trace.steps), trace})
+      response = await handle(request, env, {log: keepSteps(trace.steps), trace, defer: (put) => {
+        deferred.push(put)
+      }})
     } catch (error) {
       // A 500 tells GitHub the delivery failed, so it shows up in the App's
       // "Recent Deliveries" tab rather than vanishing. GitHub never retries a
@@ -461,8 +489,17 @@ export default {
     // One structured record per delivery saying which path it took and what it
     // cost in API calls, so Workers Logs (which records each invocation's CPU
     // time alongside it, and indexes these fields) can attribute the CPU tail;
-    // analytics alone cannot split it. See CLAUDE.md.
-    console.log({...trace, status: response.status, result: await response.clone().text()})
+    // analytics alone cannot split it. See CLAUDE.md. Logged once the
+    // deferred writes are done, so their timings and failures are in it.
+    // respondedMs is what GitHub waited (its timeout is 10 s); the invocation's
+    // own wall time also counts the deferred writes
+    const record = {status: response.status, result: await response.clone().text(), respondedMs: Date.now() - start}
+    const logged = Promise.all(deferred).then(() => console.log({...trace, ...record}))
+    if (ctx) {
+      ctx.waitUntil(logged)
+    } else {
+      await logged
+    }
     return response
   },
 }
