@@ -13,7 +13,7 @@
 //       -in downloaded.private-key.pem -out pkcs8.pem
 
 import { normalizeConfig, parseConfig } from '../src/config.js'
-import { resolveStatus } from '../src/core.js'
+import { isWatched, resolveStatus } from '../src/core.js'
 
 export const CONFIG_DIR = '.github'
 export const CANONICAL_CONFIG = 'circleci-artifacts.yml'
@@ -300,9 +300,13 @@ export async function shared({kv, privateKey, name, read, trace, field, now = Da
   }
   if (entry !== null && entry.expires > now()) {
     trace[field] = 'hit'
+    // How much of its life was left, to tell whether the TTL is well chosen
+    trace[`${field}LeftS`] = Math.round((entry.expires - now()) / 1000)
     return entry
   }
-  trace[field] ??= 'miss'
+  // 'expired' is an entry KV still served past the life sealed into it;
+  // 'miss' is nothing stored, or nothing visible yet from this location
+  trace[field] ??= entry === null ? 'miss' : 'expired'
   const {value, ttl} = await read()
   const fresh = {value, expires: now() + ttl * 1000}
   if (ttl >= 60) {
@@ -339,6 +343,11 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
   const payload = JSON.parse(body)
   trace.context = payload.context
   trace.state = payload.state
+  // The status's own id pairs CircleCI's twin deliveries exactly (each twin is
+  // a separate status), and created_at against the delivery GUID's send time
+  // splits CircleCI's delay from GitHub's
+  trace.statusId = payload.id
+  trace.created = payload.created_at
   // Cheap filter first: most status events on a busy repo are not ours, and
   // this path must not cost an API call
   if (!(payload.context ?? '').startsWith('ci/circleci: ')) {
@@ -402,6 +411,15 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
     return new Response('ignored: no artifact-path configured', {status: 200})
   }
 
+  // A watched job with a URL usually ends in a post, so start getting the token
+  // now, alongside the artifact check, rather than after it: that saved ~90 ms
+  // (p50) to ~200 ms (p90) per post. The cost is a token fetched for a watched
+  // job that turns out to post nothing (no artifacts, no-artifact-state: skip).
+  // Not awaited: a failure surfaces where the token is awaited below, and if
+  // nothing awaits it, cached() has already attached a handler to it.
+  if (isWatched(config, payload.context) && payload.target_url) {
+    token()
+  }
   const status = await resolveStatus({payload, config, fetchFn, log})
   if (status === null) {
     return new Response('ignored: not a watched job, or no artifacts with no-artifact-state: skip', {status: 200})
@@ -449,6 +467,7 @@ let served = 0
 
 export default {
   async fetch(request, env, ctx) {
+    const start = Date.now()
     isolate ??= crypto.randomUUID().slice(0, 8)
     const trace = {delivery: request.headers.get('x-github-delivery'), isolate, served: ++served, steps: []}
     // KV writes, finished after the response has gone (see shared)
@@ -472,7 +491,9 @@ export default {
     // time alongside it, and indexes these fields) can attribute the CPU tail;
     // analytics alone cannot split it. See CLAUDE.md. Logged once the
     // deferred writes are done, so their timings and failures are in it.
-    const record = {status: response.status, result: await response.clone().text()}
+    // respondedMs is what GitHub waited (its timeout is 10 s); the invocation's
+    // own wall time also counts the deferred writes
+    const record = {status: response.status, result: await response.clone().text(), respondedMs: Date.now() - start}
     const logged = Promise.all(deferred).then(() => console.log({...trace, ...record}))
     if (ctx) {
       ctx.waitUntil(logged)

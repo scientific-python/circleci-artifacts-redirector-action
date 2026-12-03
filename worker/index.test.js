@@ -284,12 +284,15 @@ test('the default entry point answers without touching the network', async (t) =
 test('the log record names the delivery and the steps taken', async (t) => {
   const logged = t.mock.method(console, 'log', () => {})
   t.mock.method(globalThis, 'fetch', backend().fetchFn)
-  const request = webhook(PAYLOAD)
+  const request = webhook({...PAYLOAD, id: 7, created_at: '2026-12-03T12:00:00Z'})
   request.headers.set('x-github-delivery', 'abc-123')
   assert.equal((await worker.fetch(request, ENV)).status, 200)
 
   const record = logged.mock.calls[0].arguments[0]
   assert.equal(record.delivery, 'abc-123')
+  assert.equal(record.statusId, 7, 'pairs CircleCI twins')
+  assert.equal(record.created, '2026-12-03T12:00:00Z')
+  assert.ok(record.respondedMs >= 0, 'what GitHub waited')
   assert.match(record.result, /^posted success: /)
   assert.ok(record.steps.some((step) => step.startsWith('First artifact: ')), 'core narration kept')
   assert.ok(record.waits.some((wait) => wait.startsWith('POST api.github.com/repos/')), 'subrequests timed')
@@ -674,6 +677,88 @@ test('KV writes finish after the response, and are still logged', async (t) => {
   assert.equal(record.kvToken, 'miss')
   assert.ok(record.waits.some((w) => w.startsWith('kvToken put ok')), 'put timed')
   assert.ok(record.waits.some((w) => w.startsWith('kvConfig put ok')), 'put timed')
+})
+
+test('a KV entry says why it missed, and how long a hit had left', async () => {
+  clearCache()
+  const kv = fakeKV()
+  await plant(kv, CONFIG_NAME_KV, parseConfig(CONFIG))
+  await plant(kv, TOKEN_NAME_KV, 'ghs_stale', Date.now() - 1000)   // served past its life
+  const {fetchFn} = backend({expiresAt: HOUR_FROM_NOW()})
+  const trace = {}
+  await handle(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: kv}, {fetchFn, trace})
+  assert.equal(trace.kvConfig, 'hit')
+  assert.ok(trace.kvConfigLeftS > 3500 && trace.kvConfigLeftS <= 3600, String(trace.kvConfigLeftS))
+  assert.equal(trace.kvToken, 'expired')
+  assert.equal(trace.kvTokenLeftS, undefined)
+})
+
+test('the token is fetched alongside the artifact check, not after it', async () => {
+  clearCache()
+  const kv = fakeKV()
+  await plant(kv, CONFIG_NAME_KV, parseConfig(CONFIG))
+  const {fetchFn: answer, seen} = backend({expiresAt: HOUR_FROM_NOW()})
+  let minting
+  const minted = new Promise((resolve) => {
+    minting = resolve
+  })
+  const fetchFn = async (url, options) => {
+    if (url.endsWith('/access_tokens')) {
+      minting()
+    }
+    if (url.includes('/artifacts')) {
+      // Held until the mint has started: without the prefetch it never would
+      await Promise.race([minted, new Promise((_, reject) => setTimeout(() => reject(new Error('token not prefetched')), 2000))])
+    }
+    return answer(url, options)
+  }
+  const response = await handle(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: kv}, {fetchFn})
+  assert.match(await response.text(), /^posted success/)
+  assert.equal(seen.filter((r) => r.url.endsWith('/access_tokens')).length, 1, 'minted once')
+
+  // An unwatched job never pays for it
+  clearCache()
+  const quiet = fakeKV()
+  await plant(quiet, CONFIG_NAME_KV, parseConfig(CONFIG))
+  const other = backend()
+  await handle(webhook({...PAYLOAD, context: 'ci/circleci: lint'}), {...ENV, CONFIG_CACHE: quiet}, {fetchFn: other.fetchFn})
+  assert.equal(other.seen.length, 0)
+})
+
+test('a prefetched token that fails fails the delivery, once', async () => {
+  clearCache()
+  const kv = fakeKV()
+  await plant(kv, CONFIG_NAME_KV, parseConfig(CONFIG))
+  const {fetchFn: answer} = backend()
+  const fetchFn = async (url, options) => {
+    if (url.endsWith('/access_tokens')) {
+      throw new Error('mint failed')
+    }
+    return answer(url, options)
+  }
+  await assert.rejects(handle(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: kv}, {fetchFn}), /mint failed/)
+
+  // and one nobody ends up needing is not an unhandled rejection
+  clearCache()
+  const skip = fakeKV()
+  await plant(skip, CONFIG_NAME_KV, parseConfig(`${CONFIG}no-artifact-state: skip\n`))
+  const {fetchFn: empty} = backend({artifacts: {items: []}})
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const response = await handle(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: skip}, {fetchFn: async (url, options) => {
+      if (url.endsWith('/access_tokens')) {
+        throw new Error('mint failed')
+      }
+      return empty(url, options)
+    }})
+    assert.match(await response.text(), /^ignored: not a watched job, or no artifacts/)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+  assert.deepEqual(unhandled, [])
 })
 
 test('trace times every subrequest, in order, with how it ended', async () => {

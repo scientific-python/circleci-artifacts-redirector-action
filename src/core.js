@@ -224,10 +224,13 @@ export async function artifactExists(fetchFn, url) {
 // `log` is called with either a string or, for messages that are expensive to
 // build, a thunk returning one. A sink that discards debug output must simply
 // not call the thunk; see the CPU note below.
+// Each job reports itself as a "ci/circleci: <name>" status context
+export function isWatched(config, context) {
+  return config.jobNames.some((name) => context === `ci/circleci: ${name}`)
+}
+
 export async function resolveStatus({payload, config, fetchFn = globalThis.fetch, log = () => {}}) {
-  // Each job reports itself as a "ci/circleci: <name>" status context
-  const contexts = config.jobNames.map((name) => `ci/circleci: ${name}`)
-  if (!contexts.includes(payload.context)) {
+  if (!isWatched(config, payload.context)) {
     log(`Ignoring context: ${payload.context}`)
     return null
   }

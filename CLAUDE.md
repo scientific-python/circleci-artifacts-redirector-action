@@ -344,9 +344,16 @@ not a code change):
   `installation`, `context`, `state`, `token`/`config` (`hit` or `miss` on the
   per-isolate caches; absent when the delivery stopped before them; `token`
   is also absent when the cached config made it unnecessary), `kvConfig` and
-  `kvToken` (`hit`, `miss`, `unreadable` for a failed get or an entry that
-  would not open, or `put-error`, on the KV caches; the field was `kv` for the
-  config alone before tokens were shared), `steps`
+  `kvToken` (`hit`, `miss` for nothing stored or nothing visible yet,
+  `expired` for an entry KV served past the life sealed into it, `unreadable`
+  for a failed get or an entry that would not open, or `put-error`, on the KV
+  caches; the field was `kv` for the config alone before tokens were shared),
+  `kvConfigLeftS`/`kvTokenLeftS` (seconds of life a KV hit had left),
+  `statusId` and `created` (the CircleCI status's own `id` and `created_at`:
+  twins differ in `statusId`, and `created` against the delivery GUID's send
+  time splits CircleCI's delay from GitHub's), `respondedMs` (what GitHub
+  waited; the invocation's wall time also counts the deferred KV writes),
+  `steps`
   (the core's `log` narration, strings only — thunks are dropped unevaluated
   by `keepSteps`), `waits` (every fetch and KV get/put after the pending
   check, in order, as `<what> <status> <ms>ms`, e.g.
@@ -389,6 +396,9 @@ not a code change):
   ~0.1 s apart (563 of 1,291 posts in the week before were twins), so both
   copies miss every cache, mint and post; no cache short of a Durable Object
   could dedupe that, and it is not worth one while nothing is killed.
+  Posts used to wait for the token after the artifact check (p50 88 ms, p90
+  195 ms); a watched job with a URL now starts it alongside, at the cost of a
+  token fetched for a watched job that then posts nothing.
 - **First tail with the path logged (10 min, 21 deliveries, 2026-10-27):**
   pending ~1.5 ms and not-CircleCI ~1 ms; `no .github/circleci-artifacts.yml`
   ~5.5 ms and not-watched/no-artifacts ~8.5 ms (token + config, ~0.4 s wall);
