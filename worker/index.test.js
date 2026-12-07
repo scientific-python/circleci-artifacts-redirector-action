@@ -725,6 +725,39 @@ test('the token is fetched alongside the artifact check, not after it', async ()
   assert.equal(other.seen.length, 0)
 })
 
+test('a prefetched token nobody needs still settles before the request ends', async (t) => {
+  // Workers drop the settling of a promise whose request has ended, and this
+  // one is cached for the next delivery on the isolate, so the request is
+  // kept alive (ctx.waitUntil) until the mint finishes
+  clearCache()
+  t.mock.method(console, 'log', () => {})
+  const kv = fakeKV()
+  await plant(kv, CONFIG_NAME_KV, parseConfig(`${CONFIG}no-artifact-state: skip\n`))
+  const {fetchFn: answer} = backend({artifacts: {items: []}, expiresAt: HOUR_FROM_NOW()})
+  let open
+  const gate = new Promise((resolve) => {
+    open = resolve
+  })
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/access_tokens')) {
+      await gate
+    }
+    return answer(url, options)
+  })
+  const pending = []
+  const response = await worker.fetch(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: kv}, {waitUntil: (p) => pending.push(p)})
+  assert.match(await response.text(), /^ignored: not a watched job, or no artifacts/)
+  let ended = false
+  Promise.all(pending).then(() => {
+    ended = true
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(ended, false, 'still waiting on the mint')
+  open()
+  await Promise.all(pending)
+  assert.ok(kv.store.has(TOKEN_NAME_KV), 'and the token it got is shared')
+})
+
 test('a prefetched token that fails fails the delivery, once', async () => {
   clearCache()
   const kv = fakeKV()
@@ -747,13 +780,15 @@ test('a prefetched token that fails fails the delivery, once', async () => {
   const onUnhandled = (reason) => unhandled.push(reason)
   process.on('unhandledRejection', onUnhandled)
   try {
+    const kept = []
     const response = await handle(webhook(PAYLOAD), {...ENV, CONFIG_CACHE: skip}, {fetchFn: async (url, options) => {
       if (url.endsWith('/access_tokens')) {
         throw new Error('mint failed')
       }
       return empty(url, options)
-    }})
+    }, defer: (p) => kept.push(p)})
     assert.match(await response.text(), /^ignored: not a watched job, or no artifacts/)
+    await Promise.all(kept)   // kept alive, and resolves rather than rejects
     await new Promise((resolve) => setTimeout(resolve, 10))
   } finally {
     process.off('unhandledRejection', onUnhandled)
