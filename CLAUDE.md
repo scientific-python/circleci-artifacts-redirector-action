@@ -399,6 +399,24 @@ not a code change):
   Posts used to wait for the token after the artifact check (p50 88 ms, p90
   195 ms); a watched job with a URL now starts it alongside, at the cost of a
   token fetched for a watched job that then posts nothing.
+- **Four days after deferring writes and prefetching (8,576 deliveries,
+  2026-12-03 to 07):** posts answered in p50 976 ms (was ~1,360), max 5.0 s
+  (a GitHub 500 on the status POST, after 2.2 s). CPU p99 11 ms, 1.2% over
+  10 ms. 1,157 of 2,065 final CircleCI statuses arrived twice, each twin a
+  distinct `statusId`, so CircleCI really does create two statuses. No KV
+  entry ever read as `expired`: the unexplained token misses are entries not
+  yet visible. CircleCI to GitHub send p50 0.7 s, GitHub to Worker p50 0.3 s.
+- **A cached promise must settle inside the request that made it.** The
+  isolate `Map` holds promises, and Workers drop the settling of one whose
+  request has ended. Every creator used to await its own, until the token
+  prefetch: a delivery that prefetched and then returned early (deduped, or
+  nothing to post) left a promise that never settled, and the next delivery
+  for that installation on the isolate failed with "This promise was created
+  by a request that has since ended" (two SciPy deliveries, 2026-12-03 and
+  05; their twins posted). So anything started and not awaited goes to
+  `defer` (`ctx.waitUntil`), and the handler `drain`s that list, since work
+  can queue more after the response (the prefetch's own KV write). Node
+  does not enforce this, so a test checks the request stays open instead.
 - **First tail with the path logged (10 min, 21 deliveries, 2026-10-27):**
   pending ~1.5 ms and not-CircleCI ~1 ms; `no .github/circleci-artifacts.yml`
   ~5.5 ms and not-watched/no-artifacts ~8.5 ms (token + config, ~0.4 s wall);

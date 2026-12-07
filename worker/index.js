@@ -417,8 +417,17 @@ export async function handle(request, env, {fetchFn = globalThis.fetch, log = ()
   // job that turns out to post nothing (no artifacts, no-artifact-state: skip).
   // Not awaited: a failure surfaces where the token is awaited below, and if
   // nothing awaits it, cached() has already attached a handler to it.
+  //
+  // But it must settle before this request ends, so it goes to `defer` too
+  // (ctx.waitUntil). The promise sits in the isolate's Map, and Workers drop
+  // the settling of a promise whose request has ended: a delivery that took
+  // the prefetch and then returned early (deduped, or nothing to post) left
+  // a promise that never settles, and the next delivery for that
+  // installation on the isolate failed with "This promise was created by a
+  // request that has since ended". Two SciPy deliveries, 2026-12-03 and 05.
   if (isWatched(config, payload.context) && payload.target_url) {
-    token()
+    const prefetch = token()
+    defer?.(prefetch.catch(() => {}))
   }
   const status = await resolveStatus({payload, config, fetchFn, log})
   if (status === null) {
@@ -459,6 +468,15 @@ export function keepSteps(steps) {
   }
 }
 
+// Await every deferred promise, including any queued while waiting (the
+// prefetched token queues its own KV write only once it is minted). None
+// rejects: each is wrapped to record or ignore its failure.
+export async function drain(list) {
+  for (let i = 0; i < list.length; i++) {
+    await list[i]
+  }
+}
+
 // Which isolate served a delivery and how many it had served by then, so the
 // log can tell a cold isolate (served: 1) from a warm one. The id is made on
 // first use because Workers forbid randomness at global scope.
@@ -494,7 +512,7 @@ export default {
     // respondedMs is what GitHub waited (its timeout is 10 s); the invocation's
     // own wall time also counts the deferred writes
     const record = {status: response.status, result: await response.clone().text(), respondedMs: Date.now() - start}
-    const logged = Promise.all(deferred).then(() => console.log({...trace, ...record}))
+    const logged = drain(deferred).then(() => console.log({...trace, ...record}))
     if (ctx) {
       ctx.waitUntil(logged)
     } else {
