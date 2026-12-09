@@ -1,6 +1,10 @@
-# Weekly report of the deployed Worker's usage against the free-tier limits,
-# because nobody runs tools/cf-usage.py by hand on a schedule. The signal that
-# matters is Cloudflare actually killing invocations (exceededCpu outcomes):
+# Daily report of the deployed Worker's usage against the free-tier limits,
+# because nobody runs tools/cf-usage.py by hand on a schedule. Daily, not
+# weekly, because the most urgent thing it catches is failed deliveries (the
+# Worker answering 5xx): a Worker bug or a CircleCI change can drop every
+# status, GitHub keeps deliveries for only ~3 days, and tools/redeliver.mjs can
+# resend them only within that window. The other signal is Cloudflare actually
+# killing invocations (exceededCpu outcomes):
 # the observed CPU p99 already sits near the free plan's 10 ms limit (see
 # CLAUDE.md), so a high p99 alone is only reported in the log, and real
 # problems fail the check and open an issue -- a red X on a cron run is
@@ -14,7 +18,7 @@
 name: Worker usage
 on:  # yamllint disable-line rule:truthy
   schedule:
-    - cron: '17 12 * * 1'  # Mondays, 12:17 UTC
+    - cron: '17 12 * * *'  # daily, 12:17 UTC
   workflow_dispatch:
 
 permissions:
@@ -63,14 +67,14 @@ jobs:
             esac
           done
 
-      # 8 days, not 7, so consecutive weekly runs overlap rather than leave a
-      # gap when cron fires late. --check exits non-zero on anything worth a
-      # look; "no requests at all" also exits non-zero, which is right -- a
-      # silent week more likely means deliveries stopped than that every repo
-      # went quiet.
+      # 1.05 days (about 25 hours), not 1, so consecutive daily runs overlap
+      # rather than leave a gap when cron fires late. --check exits non-zero on
+      # anything worth a look; "no requests at all" also exits non-zero, which
+      # is right -- a silent day more likely means deliveries stopped than that
+      # every repo went quiet.
       - name: Report usage
         shell: bash
-        run: tools/cf-usage.py 8 --check 2>&1 | tee report.txt
+        run: tools/cf-usage.py 1.05 --check 2>&1 | tee report.txt
 
       # The report has to travel through a step output because the composite
       # action below only takes literal inputs, not files from this job
@@ -82,7 +86,7 @@ jobs:
         run: |
           {
             echo 'body<<REPORT_EOF'
-            echo "Weekly \`tools/cf-usage.py --check\` failed: $RUN_URL"
+            echo "Daily \`tools/cf-usage.py --check\` failed: $RUN_URL"
             echo
             echo '```'
             cat report.txt 2>/dev/null || echo 'no report was produced; see the run log'

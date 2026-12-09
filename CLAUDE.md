@@ -52,7 +52,7 @@ npm run coverage  # the same, with a hard 100% line/branch/function floor
 npx ncc build index.js -o dist   # after ANY change to index.js or src/
 pre-commit run --all-files       # yamllint + eslint, as CI runs them
 npx wrangler deploy              # manual deploy; normally CI does this, see below
-tools/cf-usage.py [days]         # deployed Worker usage vs the free-tier limits
+tools/cf-usage.py [days] [--until TIME]   # deployed Worker usage vs the free-tier limits
 tools/diagnose-pr.py <org>/<repo> <PR#>   # why a fork PR has no CircleCI status
 tools/redeliver.mjs --app-id <ID> --key <pem> [--since <date>] [--apply]   # resend failed App deliveries
 ```
@@ -496,14 +496,22 @@ code that could walk the payload.
 
 Check real usage with `tools/cf-usage.py` (`$CLOUDFLARE_API_TOKEN` if exported,
 else the token `wrangler login` stored). It reports CPU quantiles and invocation
-outcomes, and flags a p99 over the limit. `--check` exits non-zero on real
-problems — non-success invocation outcomes (where `exceededCpu` kills land), a
-peak day past half the request quota, or no traffic at all — while a p99 over
-the CPU limit alone is only reported, since Cloudflare tolerates occasional
-overruns and failing on it meant a weekly issue for a standing condition
-(gh-132). `.github/workflows/usage.yml` runs the check weekly and opens (or
-comments on) an issue on failure, so it does not depend on anyone remembering
-to run it. It shares the `CLOUDFLARE_ACCOUNT_ID` repo secret with
+outcomes, the Worker's HTTP responses other than 200, and flags a p99 over
+the limit. `--check` exits non-zero on real problems — more than 5 failed
+deliveries (5xx or 401) per day, non-success invocation outcomes (where
+`exceededCpu` kills land), a peak day past half the request quota, or no
+traffic at all — while a p99 over the CPU limit alone is only reported, since
+Cloudflare tolerates occasional overruns and failing on it meant a weekly
+issue for a standing condition (gh-132). **Failed deliveries are only visible
+in `httpResponseStatus`**: a 500 the Worker returns on purpose is still a
+`success` invocation, so neither the CircleCI URL bug nor the prefetch bug
+showed in the outcomes; both were found by pulling logs by hand. The analytics
+token reads it, no Workers Logs access needed. The threshold is because GitHub
+fails a status POST now and then (two in 2026-12-02 to 08); the outages ran
+at 100 (2026-11-09 to 10) and 132 (2026-11-18) in a day, and `--until` replays
+those windows. `.github/workflows/usage.yml` runs the check **daily** over the
+last 1.05 days and opens (or comments on) an issue on failure, so a broken
+Worker is noticed inside GitHub's ~3-day redelivery window. It shares the `CLOUDFLARE_ACCOUNT_ID` repo secret with
 deploy but needs its own `CLOUDFLARE_ANALYTICS_TOKEN` — a repo secret with
 Account Analytics: Read **only**, never the deploy token, which can write to
 production.
