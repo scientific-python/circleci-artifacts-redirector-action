@@ -7,15 +7,31 @@ cannot refresh it, so export the API token if you got tired of logging back in.
 A token needs only **Account Analytics: Read** if $CLOUDFLARE_ACCOUNT_ID is also
 exported, and additionally Account Settings: Read if it is not.
 
-Usage: ./cf-usage.py [days] [--check]  (default 7 days)
+Usage: ./cf-usage.py [days] [--check] [--until TIME]  (default 7 days)
 
---check exits non-zero when something needs attention -- non-success
-invocation outcomes (which is where exceededCpu kills appear), a peak day past
-half the request quota, or no traffic at all -- so CI can turn the report into
-an issue. A CPU p99 over the limit is reported but does not fail the check on
+days may be fractional (CI uses 1.05, a day plus slack for a late cron), and
+--until ends the window somewhere other than now, e.g. 2026-11-19T00:00, to
+look back at an incident.
+
+--check exits non-zero when something needs attention -- failed deliveries
+(more than FAILED_PER_DAY responses that are 5xx or 401 per day of the
+window), non-success invocation outcomes (which is where exceededCpu kills
+appear), a peak day past half the request quota, or no traffic at all -- so CI
+can turn the report into an issue.
+
+Failed deliveries come from the HTTP status the Worker answered with. The
+invocation outcome cannot show them: a delivery the Worker fails on purpose,
+with a 500 so it shows in the App's Recent Deliveries, is still a `success`
+invocation. Both Worker bugs of November and December 2026 were visible only
+here. GitHub itself fails a status POST now and then (about one a few days),
+hence a threshold rather than any 500; the outages ran at 50+ a day. A 401 is
+a webhook signature mismatch, i.e. a broken WEBHOOK_SECRET, which fails every
+delivery. Other 4xx (405 for a stray GET) are reported but never fail it.
+The counts are from adaptive (sampled) analytics, so approximate. A CPU p99 over the limit is reported but does not fail the check on
 its own: Cloudflare tolerates occasional overruns, and the harm from
 consistent ones shows up as exceededCpu outcomes, which do fail it (gh-132).
 """
+import argparse
 import json
 import os
 import re
@@ -28,6 +44,7 @@ from pathlib import Path
 GRAPHQL = 'https://api.cloudflare.com/client/v4/graphql'
 DAILY_FREE_REQUESTS = 100_000  # Workers free plan, per UTC day
 FREE_CPU_LIMIT_US = 10_000  # 10 ms per invocation; over it, status is exceededCpu
+FAILED_PER_DAY = 5  # see the docstring: GitHub blips are ~1 per few days, outages 50+/day
 CONFIG = Path('~/.config/.wrangler/config/default.toml').expanduser()
 
 
@@ -87,7 +104,7 @@ query($tag:string!, $start:Time!, $end:Time!, $script:string!) {
   viewer { accounts(filter:{accountTag:$tag}) {
     workersInvocationsAdaptive(limit:100, filter:{
         datetime_geq:$start, datetime_leq:$end, scriptName:$script}) {
-      dimensions { status }
+      dimensions { status httpResponseStatus }
       sum { requests }
     }
   }}
@@ -95,9 +112,12 @@ query($tag:string!, $start:Time!, $end:Time!, $script:string!) {
 
 
 def main():
-    args = [arg for arg in sys.argv[1:] if arg != '--check']
-    check = len(args) < len(sys.argv) - 1
-    days = int(args[0]) if args else 7
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('days', nargs='?', type=float, default=7)
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--until', type=datetime.fromisoformat)
+    opts = parser.parse_args()
+    days, check = opts.days, opts.check
     tok = token()
 
     wrangler = Path(__file__).resolve().parent.parent / 'wrangler.toml'
@@ -109,7 +129,8 @@ def main():
     account = os.environ.get('CLOUDFLARE_ACCOUNT_ID') or api(
         'https://api.cloudflare.com/client/v4/accounts', tok)['result'][0]['id']
 
-    end = datetime.now(timezone.utc)
+    end = opts.until.replace(tzinfo=opts.until.tzinfo or timezone.utc) if opts.until \
+        else datetime.now(timezone.utc)
     start = end - timedelta(days=days)
     fmt = '%Y-%m-%dT%H:%M:%SZ'
     rows = gql(tok, QUERY, dict(
@@ -117,9 +138,9 @@ def main():
         start=start.strftime(fmt), end=end.strftime(fmt),
     ))['viewer']['accounts'][0]['workersInvocationsAdaptive']
     if not rows:
-        sys.exit(f'no requests to {script} in the last {days} days')
+        sys.exit(f'no requests to {script} in the last {days:g} days')
 
-    print(f'{script}  (last {days} days, free tier = {DAILY_FREE_REQUESTS:,} req/day)\n')
+    print(f'{script}  (last {days:g} days to {end:%Y-%m-%d %H:%M} UTC, free tier = {DAILY_FREE_REQUESTS:,} req/day)\n')
     print(f'{"date":<12}{"reqs":>7}{"errs":>6}{"subreq":>8}{"cpu p50":>9}{"cpu p99":>9}'
           f'{"% of quota":>12}')
     print('-' * 63)
@@ -144,12 +165,24 @@ def main():
         tag=account, script=script,
         start=start.strftime(fmt), end=end.strftime(fmt),
     ))['viewer']['accounts'][0]['workersInvocationsAdaptive']
-    bad = {row['dimensions']['status']: row['sum']['requests']
-           for row in statuses if row['dimensions']['status'] != 'success'}
+    bad, answered = {}, {}
+    for row in statuses:
+        dims, n = row['dimensions'], row['sum']['requests']
+        if dims['status'] != 'success':
+            bad[dims['status']] = bad.get(dims['status'], 0) + n
+        answered[dims['httpResponseStatus']] = answered.get(dims['httpResponseStatus'], 0) + n
     print('invocation outcomes: ' + (', '.join(f'{k}={v}' for k, v in bad.items())
                                      if bad else 'all success'))
+    others = {k: v for k, v in sorted(answered.items()) if k != 200}
+    print('responses other than 200: ' + (', '.join(f'{k}={v}' for k, v in others.items())
+                                          if others else 'none'))
+    failed = sum(v for k, v in answered.items() if k >= 500 or k == 401)
 
     problems = []
+    if failed > FAILED_PER_DAY * max(days, 1):
+        problems.append(
+            f'{failed} failed deliveries (5xx or 401) in {days:g} days, over the '
+            f'{FAILED_PER_DAY}/day threshold; Workers Logs has the `result` of each')
     if bad:
         problems.append(
             'non-success invocation outcomes: '
